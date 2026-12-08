@@ -1,3 +1,99 @@
-import {client,reply,preflight} from '../_shared/http.ts';
-function secureShuffle<T>(input:T[]):T[]{const a=[...input];for(let i=a.length-1;i>0;i--){const rand=new Uint32Array(1);crypto.getRandomValues(rand);const j=rand[0]%(i+1);[a[i],a[j]]=[a[j],a[i]]}return a}
-Deno.serve(async req=>{const pre=preflight(req);if(pre)return pre;if(req.method!=='POST')return reply({error:'Method not allowed'},405);try{const {invite_code,organizer_email}=await req.json();if(!invite_code||!/^\S+@\S+\.\S+$/.test(String(organizer_email||'')))return reply({error:'Organizer verification required'},400);const db=client();const {data:g,error:ge}=await db.from('groups').select('id,status').eq('invite_code',invite_code).single();if(ge||!g)return reply({error:'Group not found'},404);if(g.status!=='collecting')return reply({error:'This group has already drawn'},409);const {data:org}=await db.from('participants').select('id').eq('group_id',g.id).eq('email',String(organizer_email).trim().toLowerCase()).maybeSingle();if(!org)return reply({error:'Organizer email not recognized'},403);const {data:people,error:pe}=await db.from('participants').select('id').eq('group_id',g.id);if(pe)throw pe;if(!people||people.length<3)return reply({error:'At least 3 participants required'},400);const recipients=secureShuffle(people.map((p:any)=>p.id));const assignments=people.map((p:any,i:number)=>({participant_id:p.id,friend_id:recipients[(i+1)%recipients.length]}));if(assignments.some(a=>a.participant_id===a.friend_id))return reply({error:'Could not generate valid assignments'},500);const {error:ie}=await db.from('assignments').insert(assignments);if(ie)throw ie;const {error:ue}=await db.from('groups').update({status:'drawn'}).eq('id',g.id).eq('status','collecting');if(ue){await db.from('assignments').delete().in('participant_id',people.map((p:any)=>p.id));throw ue}return reply({success:true,message:'The secret draw is complete.'})}catch(e){console.error(e);return reply({error:'Unable to complete draw'},500)}});
+
+import { client, reply, preflight } from '../_shared/http.ts';
+
+Deno.serve(async req => {
+  const pre = preflight(req);
+  if (pre) return pre;
+
+  if (req.method !== 'POST') {
+    return reply({ error: 'Method not allowed' }, 405);
+  }
+
+  try {
+    const { invite_code, organizer_token } = await req.json();
+
+    if (
+      typeof invite_code !== 'string' ||
+      typeof organizer_token !== 'string' ||
+      organizer_token.length < 40
+    ) {
+      return reply({ error: 'Organizer verification required' }, 401);
+    }
+
+    const db = client();
+
+    const { data: group, error: groupError } = await db
+      .from('groups')
+      .select('id, status, organizer_token')
+      .eq('invite_code', invite_code)
+      .single();
+
+    if (groupError || !group) {
+      return reply({ error: 'Group not found' }, 404);
+    }
+
+    if (group.organizer_token !== organizer_token) {
+      return reply({ error: 'Only the organizer can start the draw' }, 403);
+    }
+
+    if (group.status !== 'collecting') {
+      return reply({ error: 'This group has already drawn' }, 409);
+    }
+
+    const { data: people, error: peopleError } = await db
+      .from('participants')
+      .select('id')
+      .eq('group_id', group.id);
+
+    if (peopleError) throw peopleError;
+
+    if (!people || people.length < 3) {
+      return reply({ error: 'At least 3 participants required' }, 400);
+    }
+
+    // Sattolo's algorithm: creates a cycle with no self-assignments.
+    const shuffled = [...people];
+
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const random = new Uint32Array(1);
+      crypto.getRandomValues(random);
+      const j = random[0] % i;
+
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+
+    const assignments = people.map((person, i) => ({
+      participant_id: person.id,
+      friend_id: shuffled[i].id
+    }));
+
+    const { error: insertError } = await db
+      .from('assignments')
+      .insert(assignments);
+
+    if (insertError) throw insertError;
+
+    const { error: updateError } = await db
+      .from('groups')
+      .update({ status: 'drawn' })
+      .eq('id', group.id)
+      .eq('status', 'collecting');
+
+    if (updateError) {
+      await db.from('assignments')
+        .delete()
+        .in('participant_id', people.map(p => p.id));
+
+      throw updateError;
+    }
+
+    return reply({
+      success: true,
+      message: 'The secret draw is complete.'
+    });
+
+  } catch (error) {
+    console.error(error);
+    return reply({ error: 'Unable to complete draw' }, 500);
+  }
+});
